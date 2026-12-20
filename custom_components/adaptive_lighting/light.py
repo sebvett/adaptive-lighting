@@ -310,7 +310,9 @@ class AdaptiveLightingRoomLight(LightEntity):
                 else:
                     light_color_temp = color_temp_kelvin
                     if not caller_supplied_color and not prefer_rgb:
-                        override_k = color_temp_curves.translate(entity_id, room)
+                        override_k = color_temp_curves.translate(
+                            entity_id, entity_brightness
+                        )
                         if override_k is not None:
                             light_color_temp = override_k
                     data[ATTR_BRIGHTNESS] = entity_brightness

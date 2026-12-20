@@ -32,7 +32,9 @@ from .const import (
     CONF_MAX_COLOR_TEMP,
     CONF_MIN_COLOR_TEMP,
     CONF_NAME,
+    DEFAULT_INTENSITY,
     DOMAIN,
+    INTENSITY_NUMBER,
 )
 from .light_util import is_binary_light
 
@@ -50,6 +52,7 @@ def async_register_websockets(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_get_curves)
     websocket_api.async_register_command(hass, ws_save_curves)
     websocket_api.async_register_command(hass, ws_set_room_brightness)
+    websocket_api.async_register_command(hass, ws_set_intensity)
     websocket_api.async_register_command(hass, ws_update_lights)
     hass.data[DOMAIN]["_ws_registered"] = True
 
@@ -358,6 +361,31 @@ def _sync_group_color_temp_curves(
             cleaned[eid] = dict(source)
 
 
+def _intensity_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
+    """Return the room-wide Adaptive Lighting intensity dial state."""
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    number = entry_data.get(INTENSITY_NUMBER)
+    switch = entry_data.get("switch")
+    value = DEFAULT_INTENSITY
+    if switch is not None and hasattr(switch, "_intensity"):
+        value = float(switch._intensity)  # noqa: SLF001
+    elif number is not None and number.native_value is not None:
+        value = float(number.native_value)
+    floor = "sleep"
+    if switch is not None and hasattr(switch, "_sun_light_settings"):
+        floor = (
+            "sleep"
+            if switch._sun_light_settings.intensity_floor_is_sleep  # noqa: SLF001
+            else "minimum"
+        )
+    return {
+        "value": round(max(0.0, min(100.0, value))),
+        "floor": floor,
+        "number_enabled": number is not None,
+        "entity_id": getattr(number, "entity_id", None) if number is not None else None,
+    }
+
+
 def _curves_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     lights = _lights_for_entry(entry)
     data = {**entry.data, **entry.options}
@@ -391,6 +419,7 @@ def _curves_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
         "color_temp_curves": color_temp_curves.export_for_ui(lights),
         "curve_groups": curve_groups,
         "room": _room_state_payload(hass, entry),
+        "intensity": _intensity_payload(hass, entry),
         "light_states": light_states,
         "available_lights": _available_lights(hass, lights),
         "ha_group_note": (
@@ -589,6 +618,48 @@ def ws_set_room_brightness(
             "entity_id": room_id,
             "brightness": brightness,
             "brightness_pct": brightness_pct,
+        },
+    )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "adaptive_lighting/set_intensity",
+        vol.Required("entry_id"): str,
+        vol.Required("intensity"): vol.All(vol.Coerce(float), vol.Range(min=0, max=100)),
+    }
+)
+@callback
+def ws_set_intensity(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Set the room-wide Adaptive Lighting intensity dial (0–100%)."""
+    entry = _entry(hass, msg["entry_id"])
+    if entry is None:
+        connection.send_error(msg["id"], "not_found", "Config entry not found")
+        return
+
+    value = float(msg["intensity"])
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id, {})
+    number = entry_data.get(INTENSITY_NUMBER)
+    switch = entry_data.get("switch")
+
+    async def _apply() -> None:
+        if number is not None:
+            await number.async_set_native_value(value)
+        elif switch is not None and hasattr(switch, "async_set_intensity"):
+            await switch.async_set_intensity(value, adapt=True)
+
+    hass.async_create_task(_apply())
+    connection.send_result(
+        msg["id"],
+        {
+            "ok": True,
+            "intensity": round(value),
+            "number_enabled": number is not None,
         },
     )
 

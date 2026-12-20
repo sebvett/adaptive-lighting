@@ -1099,3 +1099,43 @@ input[data-group-check]:disabled {
     text-align: left;
   }
 }
+
+/* Room-wide Adaptive Lighting intensity dial */
+.al-intensity-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  margin-top: 0.65rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--al-border);
+  border-radius: calc(var(--al-radius, 10px) * 0.85);
+  background: var(--al-surface-2);
+  font-size: 0.8rem;
+}
+
+.al-intensity-label {
+  font-weight: 500;
+  color: var(--al-ink);
+  white-space: nowrap;
+}
+
+.al-intensity-slider {
+  flex: 1;
+  accent-color: var(--al-accent);
+  cursor: pointer;
+  min-width: 100px;
+}
+
+.al-intensity-val {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--al-ink);
+  min-width: 2.6rem;
+  text-align: right;
+}
+
+.al-intensity-floor {
+  color: var(--al-muted);
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
