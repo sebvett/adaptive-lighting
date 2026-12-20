@@ -87,7 +87,7 @@ from .adaptation_utils import (
     prepare_adaptation_data,
 )
 from .color_and_brightness import SunLightSettings
-from .brightness_curves import BrightnessCurveSet
+from .brightness_curves import BrightnessCurveSet, ColorTempCurveSet
 from .light_util import is_binary_light
 from .const import (
     ADAPT_BRIGHTNESS_SWITCH,
@@ -100,6 +100,7 @@ from .const import (
     CONF_ADAPT_UNTIL_SLEEP,
     CONF_AUTORESET_CONTROL,
     CONF_BRIGHTNESS_CURVES,
+    CONF_COLOR_TEMP_CURVES,
     CONF_BRIGHTNESS_MODE,
     CONF_BRIGHTNESS_MODE_TIME_DARK,
     CONF_BRIGHTNESS_MODE_TIME_LIGHT,
@@ -1021,6 +1022,12 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             {CONF_BRIGHTNESS_CURVES: data.get(CONF_BRIGHTNESS_CURVES, {})}
         )
         self.brightness_curves.prune(set(self.lights) | set(self._configured_lights))
+        self.color_temp_curves = ColorTempCurveSet.from_options(
+            {CONF_COLOR_TEMP_CURVES: data.get(CONF_COLOR_TEMP_CURVES, {})},
+            min_kelvin=data[CONF_MIN_COLOR_TEMP],
+            max_kelvin=data[CONF_MAX_COLOR_TEMP],
+        )
+        self.color_temp_curves.prune(set(self.lights) | set(self._configured_lights))
         self._refresh_binary_light_types()
         observer = get_astral_observer(self.hass)
 
@@ -1399,6 +1406,10 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             min_kelvin = attributes["min_color_temp_kelvin"]
             max_kelvin = attributes["max_color_temp_kelvin"]
             color_temp_kelvin = self._settings["color_temp_kelvin"]
+            if hasattr(self, "color_temp_curves"):
+                override_k = self.color_temp_curves.translate(light, room_brightness)
+                if override_k is not None:
+                    color_temp_kelvin = override_k
             color_temp_kelvin = clamp(color_temp_kelvin, min_kelvin, max_kelvin)
             service_data[ATTR_COLOR_TEMP_KELVIN] = color_temp_kelvin
         elif "color" in features and adapt_color:

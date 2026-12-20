@@ -166,6 +166,11 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     "curve_groups",
                     conf.options.get("curve_groups", {}),
                 )
+            if "color_temp_curves" not in flat_input:
+                flat_input["color_temp_curves"] = form_data.get(
+                    "color_temp_curves",
+                    conf.options.get("color_temp_curves", {}),
+                )
             validate_options(flat_input, errors)
             if not errors:
                 return self.async_create_entry(title="", data=flat_input)

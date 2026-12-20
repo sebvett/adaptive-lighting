@@ -90,6 +90,12 @@ DOCS[CONF_CURVE_GROUPS] = (
     "one plot series. Distinct from Home Assistant light groups. 🧩"
 )
 
+CONF_COLOR_TEMP_CURVES, DEFAULT_COLOR_TEMP_CURVES = "color_temp_curves", {}
+DOCS[CONF_COLOR_TEMP_CURVES] = (
+    "Per-light dim-to-warm colour temperature curves mapping room brightness "
+    "(0–100) to Kelvin (1000–10000). Edited via the curve plot in options. 🔥"
+)
+
 CONF_MAX_COLOR_TEMP, DEFAULT_MAX_COLOR_TEMP = "max_color_temp", 5500
 DOCS[CONF_MAX_COLOR_TEMP] = "Coldest color temperature in Kelvin. ❄️"
 
@@ -410,9 +416,45 @@ def _brightness_curves_validator(value: Any) -> dict[str, dict[str, int]]:
     return result
 
 
-# Options rendered in the HA options form. Brightness curves / curve groups are
-# edited via the interactive plot (websocket), not as raw schema fields.
-OPTIONS_FORM_SKIP: set[str] = {CONF_BRIGHTNESS_CURVES, CONF_CURVE_GROUPS}
+def _color_temp_curves_validator(value: Any) -> dict[str, dict[str, int]]:
+    """Validate per-light dim-to-warm colour temperature curve maps."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise vol.Invalid("color_temp_curves must be a mapping of entity_id to points")
+    result: dict[str, dict[str, int]] = {}
+    for entity_id, points in value.items():
+        if not isinstance(entity_id, str) or not entity_id.startswith("light."):
+            raise vol.Invalid(f"Invalid light entity_id: {entity_id}")
+        if not isinstance(points, dict):
+            raise vol.Invalid(f"Colour temp curve for {entity_id} must be a mapping")
+        cleaned: dict[str, int] = {}
+        for left, right in points.items():
+            try:
+                virtual = int(left)
+                kelvin = int(right)
+            except (TypeError, ValueError) as err:
+                raise vol.Invalid(
+                    f"Invalid colour temp point {left}:{right} for {entity_id}"
+                ) from err
+            if not 0 <= virtual <= 100 or not 1000 <= kelvin <= 10000:
+                raise vol.Invalid(
+                    f"Colour temp point out of range for {entity_id}: {virtual}:{kelvin}"
+                )
+            cleaned[str(virtual)] = kelvin
+        if cleaned:
+            result[entity_id] = cleaned
+    return result
+
+
+# Options rendered in the HA options form. Brightness curves / curve groups /
+# colour temperature curves are edited via the interactive plot (websocket),
+# not as raw schema fields.
+OPTIONS_FORM_SKIP: set[str] = {
+    CONF_BRIGHTNESS_CURVES,
+    CONF_COLOR_TEMP_CURVES,
+    CONF_CURVE_GROUPS,
+}
 
 VALIDATION_TUPLES: list[tuple[str, Any, Any]] = [
     (CONF_LIGHTS, DEFAULT_LIGHTS, cv.entity_ids),  # type: ignore[arg-type]
@@ -422,6 +464,7 @@ VALIDATION_TUPLES: list[tuple[str, Any, Any]] = [
     (CONF_MIN_BRIGHTNESS, DEFAULT_MIN_BRIGHTNESS, int_between(1, 100)),
     (CONF_MAX_BRIGHTNESS, DEFAULT_MAX_BRIGHTNESS, int_between(1, 100)),
     (CONF_BRIGHTNESS_CURVES, DEFAULT_BRIGHTNESS_CURVES, _brightness_curves_validator),
+    (CONF_COLOR_TEMP_CURVES, DEFAULT_COLOR_TEMP_CURVES, _color_temp_curves_validator),
     (CONF_MIN_COLOR_TEMP, DEFAULT_MIN_COLOR_TEMP, int_between(1000, 10000)),
     (CONF_MAX_COLOR_TEMP, DEFAULT_MAX_COLOR_TEMP, int_between(1000, 10000)),
     (CONF_PREFER_RGB_COLOR, DEFAULT_PREFER_RGB_COLOR, bool),

@@ -34,11 +34,16 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
-from .brightness_curves import BrightnessCurveSet
+from .brightness_curves import BrightnessCurveSet, ColorTempCurveSet
 from .const import (
     CONF_BRIGHTNESS_CURVES,
+    CONF_COLOR_TEMP_CURVES,
     CONF_LIGHTS,
+    CONF_MAX_COLOR_TEMP,
+    CONF_MIN_COLOR_TEMP,
     CONF_NAME,
+    DEFAULT_MAX_COLOR_TEMP,
+    DEFAULT_MIN_COLOR_TEMP,
     DOMAIN,
 )
 from .light_util import is_binary_light
@@ -93,6 +98,15 @@ class AdaptiveLightingRoomLight(LightEntity):
         return BrightnessCurveSet.from_options(
             {CONF_BRIGHTNESS_CURVES: data.get(CONF_BRIGHTNESS_CURVES, {})},
             binary_lights=binary,
+        )
+
+    @property
+    def _color_temp_curves(self) -> ColorTempCurveSet:
+        data = {**self._config_entry.data, **self._config_entry.options}
+        return ColorTempCurveSet.from_options(
+            {CONF_COLOR_TEMP_CURVES: data.get(CONF_COLOR_TEMP_CURVES, {})},
+            min_kelvin=int(data.get(CONF_MIN_COLOR_TEMP, DEFAULT_MIN_COLOR_TEMP)),
+            max_kelvin=int(data.get(CONF_MAX_COLOR_TEMP, DEFAULT_MAX_COLOR_TEMP)),
         )
 
     async def async_added_to_hass(self) -> None:
@@ -236,6 +250,7 @@ class AdaptiveLightingRoomLight(LightEntity):
         color_temp_kelvin: int | None = None,
         rgb_color: tuple[int, int, int] | None = None,
         prefer_rgb: bool = False,
+        caller_supplied_color: bool = False,
         context=None,
         only_lights: list[str] | None = None,
     ) -> None:
@@ -247,6 +262,7 @@ class AdaptiveLightingRoomLight(LightEntity):
                 self._attr_is_on = self._attr_brightness > 0
 
             curves = self._curves
+            color_temp_curves = self._color_temp_curves
             targets = only_lights if only_lights is not None else self._lights
             room = self._attr_brightness or 0
 
@@ -292,11 +308,16 @@ class AdaptiveLightingRoomLight(LightEntity):
                     # On/off lights: never send brightness or colour descriptors.
                     service = SERVICE_TURN_ON
                 else:
+                    light_color_temp = color_temp_kelvin
+                    if not caller_supplied_color and not prefer_rgb:
+                        override_k = color_temp_curves.translate(entity_id, room)
+                        if override_k is not None:
+                            light_color_temp = override_k
                     data[ATTR_BRIGHTNESS] = entity_brightness
                     data.update(
                         self._color_payload_for_light(
                             entity_id,
-                            color_temp_kelvin=color_temp_kelvin,
+                            color_temp_kelvin=light_color_temp,
                             rgb_color=rgb_color,
                             prefer_rgb=prefer_rgb,
                         )
@@ -430,6 +451,7 @@ class AdaptiveLightingRoomLight(LightEntity):
             color_temp_kelvin=color_temp,
             rgb_color=tuple(rgb) if rgb else None,
             prefer_rgb=prefer_rgb,
+            caller_supplied_color=caller_supplied_color,
             context=getattr(self, "_context", None),
         )
 
