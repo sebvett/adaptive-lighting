@@ -323,3 +323,197 @@ class BrightnessCurveSet:
 # Deferred import-friendly constant (also declared in const.py).
 CONF_BRIGHTNESS_CURVES = "brightness_curves"
 DEFAULT_BRIGHTNESS_CURVES: dict[str, CurveConfig] = {}
+
+CONF_COLOR_TEMP_CURVES = "color_temp_curves"
+DEFAULT_COLOR_TEMP_CURVES: dict[str, CurveConfig] = {}
+
+DEFAULT_MIN_KELVIN = 2000
+DEFAULT_MAX_KELVIN = 5500
+ABS_MIN_KELVIN = 1000
+ABS_MAX_KELVIN = 10000
+
+
+def normalize_color_temp_config(
+    config: CurveConfig | None,
+) -> dict[str, int]:
+    """Return a sanitized percent→kelvin colour temperature curve config."""
+    if not config or not isinstance(config, dict):
+        return {}
+    cleaned: dict[str, int] = {}
+    for key, value in config.items():
+        try:
+            pct = int(key)
+            kelvin = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= pct <= 100 and ABS_MIN_KELVIN <= kelvin <= ABS_MAX_KELVIN:
+            cleaned[str(pct)] = kelvin
+    return cleaned
+
+
+def _prepare_color_temp_points(config: dict[str, int]) -> list[tuple[int, int]]:
+    """Sort percent→kelvin pairs and clamp endpoints to cover 0–100%."""
+    if not config:
+        return []
+    pts = sorted((int(k), int(v)) for k, v in config.items())
+    if pts[0][0] > 0:
+        pts.insert(0, (0, pts[0][1]))
+    if pts[-1][0] < 100:
+        pts.append((100, pts[-1][1]))
+    return pts
+
+
+class ColorTempCurve:
+    """Interpolated dim-to-warm colour temperature curve for one light.
+
+    When ``config`` is empty, ``custom`` is False and ``translate`` returns
+    ``None`` so Adaptive Lighting's sun colour temperature is used instead.
+    """
+
+    def __init__(
+        self,
+        config: CurveConfig | None = None,
+        *,
+        min_kelvin: int = DEFAULT_MIN_KELVIN,
+        max_kelvin: int = DEFAULT_MAX_KELVIN,
+    ) -> None:
+        self.min_kelvin = max(ABS_MIN_KELVIN, min(ABS_MAX_KELVIN, int(min_kelvin)))
+        self.max_kelvin = max(self.min_kelvin, min(ABS_MAX_KELVIN, int(max_kelvin)))
+        self.config: dict[str, int] = normalize_color_temp_config(config)
+        self.custom = bool(self.config)
+        self._points = _prepare_color_temp_points(self.config)
+
+    def sample_kelvin(self, virtual_pct: float) -> int:
+        """Sample the curve at a virtual room brightness percent (0–100)."""
+        x = max(0.0, min(100.0, float(virtual_pct)))
+        if not self._points:
+            # Default linear dim-to-warm preview when no custom curve is set.
+            return round(self.min_kelvin + (self.max_kelvin - self.min_kelvin) * (x / 100.0))
+        if x <= self._points[0][0]:
+            return self._points[0][1]
+        for i in range(1, len(self._points)):
+            x0, y0 = self._points[i - 1]
+            x1, y1 = self._points[i]
+            if x <= x1:
+                if x1 == x0:
+                    return y1
+                t = (x - x0) / (x1 - x0)
+                return round(y0 + (y1 - y0) * t)
+        return self._points[-1][1]
+
+    def translate(self, room_brightness: int) -> int | None:
+        """Map room brightness (0–255) to Kelvin, or None if not customized."""
+        if not self.custom:
+            return None
+        level = max(0, min(255, int(room_brightness)))
+        if level <= 0:
+            return None
+        room_pct = level * 100.0 / 255.0
+        return max(ABS_MIN_KELVIN, min(ABS_MAX_KELVIN, self.sample_kelvin(room_pct)))
+
+    def as_percent_points(self) -> list[dict[str, int]]:
+        """Return control points as {virtual, kelvin} dicts sorted by virtual %."""
+        if not self.config:
+            return []
+        return [
+            {"virtual": int(k), "kelvin": int(v)}
+            for k, v in sorted(
+                ((int(k), int(v)) for k, v in self.config.items()),
+                key=lambda item: item[0],
+            )
+        ]
+
+
+class ColorTempCurveSet:
+    """Per-light colour temperature curves for one Adaptive Lighting instance."""
+
+    def __init__(
+        self,
+        curves: dict[str, CurveConfig] | None = None,
+        *,
+        min_kelvin: int = DEFAULT_MIN_KELVIN,
+        max_kelvin: int = DEFAULT_MAX_KELVIN,
+    ) -> None:
+        self.min_kelvin = max(ABS_MIN_KELVIN, min(ABS_MAX_KELVIN, int(min_kelvin)))
+        self.max_kelvin = max(self.min_kelvin, min(ABS_MAX_KELVIN, int(max_kelvin)))
+        self._curves: dict[str, ColorTempCurve] = {}
+        for entity_id, config in (curves or {}).items():
+            cleaned = normalize_color_temp_config(config)
+            if cleaned:
+                self._curves[entity_id] = ColorTempCurve(
+                    cleaned,
+                    min_kelvin=self.min_kelvin,
+                    max_kelvin=self.max_kelvin,
+                )
+
+    @classmethod
+    def from_options(
+        cls,
+        options: dict[str, Any],
+        *,
+        min_kelvin: int = DEFAULT_MIN_KELVIN,
+        max_kelvin: int = DEFAULT_MAX_KELVIN,
+    ) -> ColorTempCurveSet:
+        """Build from config entry options (`color_temp_curves` key)."""
+        raw = options.get(CONF_COLOR_TEMP_CURVES, {}) or {}
+        if not isinstance(raw, dict):
+            return cls(min_kelvin=min_kelvin, max_kelvin=max_kelvin)
+        return cls(raw, min_kelvin=min_kelvin, max_kelvin=max_kelvin)
+
+    def get(self, entity_id: str) -> ColorTempCurve:
+        """Return the colour temperature curve for a light (uncustomized if absent)."""
+        if entity_id in self._curves:
+            return self._curves[entity_id]
+        return ColorTempCurve(min_kelvin=self.min_kelvin, max_kelvin=self.max_kelvin)
+
+    def translate(self, entity_id: str, room_brightness: int) -> int | None:
+        """Translate room brightness (0–255) to Kelvin for a light, or None."""
+        curve = self._curves.get(entity_id)
+        if curve is None:
+            return None
+        return curve.translate(room_brightness)
+
+    def set_curve(self, entity_id: str, config: CurveConfig | None) -> None:
+        """Replace or clear the colour temperature curve for a light."""
+        cleaned = normalize_color_temp_config(config)
+        if not cleaned:
+            self._curves.pop(entity_id, None)
+            return
+        self._curves[entity_id] = ColorTempCurve(
+            cleaned,
+            min_kelvin=self.min_kelvin,
+            max_kelvin=self.max_kelvin,
+        )
+
+    def remove_curve(self, entity_id: str) -> None:
+        """Clear a light's custom colour temperature curve."""
+        self._curves.pop(entity_id, None)
+
+    def prune(self, entity_ids: set[str]) -> None:
+        """Remove curves for lights no longer in the instance."""
+        for entity_id in list(self._curves):
+            if entity_id not in entity_ids:
+                del self._curves[entity_id]
+
+    def as_options(self) -> dict[str, dict[str, int]]:
+        """Serialize for config entry options."""
+        return {
+            entity_id: dict(curve.config)
+            for entity_id, curve in self._curves.items()
+            if curve.custom
+        }
+
+    def export_for_ui(self, entity_ids: list[str]) -> dict[str, Any]:
+        """Payload for the curve editor UI."""
+        result: dict[str, Any] = {}
+        for entity_id in entity_ids:
+            curve = self.get(entity_id)
+            result[entity_id] = {
+                "custom": curve.custom,
+                "points": curve.as_percent_points(),
+                "samples": [curve.sample_kelvin(i) for i in range(101)],
+                "min_kelvin": curve.min_kelvin,
+                "max_kelvin": curve.max_kelvin,
+            }
+        return result
+

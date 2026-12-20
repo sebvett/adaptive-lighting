@@ -15,15 +15,22 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_registry import async_get as async_get_entity_registry
 
 from .brightness_curves import (
+    DEFAULT_MAX_KELVIN,
+    DEFAULT_MIN_KELVIN,
     BrightnessCurveSet,
+    ColorTempCurveSet,
     binary_config_from_threshold,
+    normalize_color_temp_config,
     normalize_curve_config,
     threshold_from_config,
 )
 from .const import (
     CONF_BRIGHTNESS_CURVES,
+    CONF_COLOR_TEMP_CURVES,
     CONF_CURVE_GROUPS,
     CONF_LIGHTS,
+    CONF_MAX_COLOR_TEMP,
+    CONF_MIN_COLOR_TEMP,
     CONF_NAME,
     DOMAIN,
 )
@@ -106,6 +113,10 @@ def _light_state_payload(hass: HomeAssistant, entity_id: str) -> dict[str, Any]:
             "brightness_pct": None,
             "binary": is_binary_light(hass, entity_id),
             "is_ha_light_group": ha_group,
+            "color_temp_kelvin": None,
+            "min_color_temp_kelvin": None,
+            "max_color_temp_kelvin": None,
+            "supports_color_temp": False,
         }
     brightness = state.attributes.get(ATTR_BRIGHTNESS)
     brightness_pct = None
@@ -113,6 +124,8 @@ def _light_state_payload(hass: HomeAssistant, entity_id: str) -> dict[str, Any]:
         brightness_pct = round(100 * int(brightness) / 255)
     elif state.state == STATE_ON and is_binary_light(hass, entity_id):
         brightness_pct = 100
+    supported_modes = state.attributes.get("supported_color_modes") or []
+    supports_color_temp = "color_temp" in {str(mode) for mode in supported_modes}
     return {
         "state": state.state,
         "brightness": brightness,
@@ -122,6 +135,10 @@ def _light_state_payload(hass: HomeAssistant, entity_id: str) -> dict[str, Any]:
         "group_members": list(state.attributes.get("entity_id") or [])
         if ha_group
         else [],
+        "color_temp_kelvin": state.attributes.get("color_temp_kelvin"),
+        "min_color_temp_kelvin": state.attributes.get("min_color_temp_kelvin"),
+        "max_color_temp_kelvin": state.attributes.get("max_color_temp_kelvin"),
+        "supports_color_temp": supports_color_temp,
     }
 
 
@@ -288,6 +305,59 @@ def _sync_group_curves(
             cleaned[eid] = dict(source)
 
 
+def _clean_color_temp_payload(
+    entity_id: str,
+    payload: dict[str, Any],
+    binary_lights: set[str],
+) -> dict[str, int]:
+    """Normalize a per-light colour temperature curve payload.
+
+    Accepts ``{"points": [{"virtual": x, "kelvin": k}, ...]}``,
+    ``{"0": k, ...}``, or ``{"custom": False}`` (returning ``{}`` to clear).
+    Always returns ``{}`` for binary (on/off) lights.
+    """
+    if entity_id in binary_lights:
+        return {}
+    if payload.get("custom") is False:
+        return {}
+    if "points" in payload:
+        raw_points = payload["points"]
+        if not isinstance(raw_points, list):
+            return {}
+        points: dict[str, int] = {}
+        for p in raw_points:
+            if not isinstance(p, dict):
+                continue
+            try:
+                virtual = int(p["virtual"])
+                kelvin = int(p["kelvin"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            points[str(virtual)] = kelvin
+        return normalize_color_temp_config(points)  # type: ignore[arg-type]
+    return normalize_color_temp_config(payload)
+
+
+def _sync_group_color_temp_curves(
+    cleaned: dict[str, dict[str, int]],
+    groups: dict[str, dict[str, Any]],
+    binary_lights: set[str],
+) -> None:
+    """Copy each group's primary colour temperature curve onto every member."""
+    for group in groups.values():
+        members = list(group.get("members") or [])
+        if len(members) < 2:
+            continue
+        primary = members[0]
+        if primary not in cleaned:
+            continue
+        source = cleaned[primary]
+        for eid in members[1:]:
+            if (eid in binary_lights) != (primary in binary_lights):
+                continue
+            cleaned[eid] = dict(source)
+
+
 def _curves_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     lights = _lights_for_entry(entry)
     data = {**entry.data, **entry.options}
@@ -295,6 +365,13 @@ def _curves_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     curves = BrightnessCurveSet.from_options(
         {CONF_BRIGHTNESS_CURVES: data.get(CONF_BRIGHTNESS_CURVES, {})},
         binary_lights=binary_lights,
+    )
+    min_color_temp = int(data.get(CONF_MIN_COLOR_TEMP, DEFAULT_MIN_KELVIN))
+    max_color_temp = int(data.get(CONF_MAX_COLOR_TEMP, DEFAULT_MAX_KELVIN))
+    color_temp_curves = ColorTempCurveSet.from_options(
+        {CONF_COLOR_TEMP_CURVES: data.get(CONF_COLOR_TEMP_CURVES, {})},
+        min_kelvin=min_color_temp,
+        max_kelvin=max_color_temp,
     )
     light_states = {eid: _light_state_payload(hass, eid) for eid in lights}
     curve_groups = _normalize_curve_groups(
@@ -309,6 +386,9 @@ def _curves_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
         "names": _friendly_names(hass, lights),
         "binary_lights": sorted(binary_lights),
         "curves": curves.export_for_ui(lights),
+        "min_color_temp": min_color_temp,
+        "max_color_temp": max_color_temp,
+        "color_temp_curves": color_temp_curves.export_for_ui(lights),
         "curve_groups": curve_groups,
         "room": _room_state_payload(hass, entry),
         "light_states": light_states,
@@ -380,6 +460,7 @@ def ws_get_curves(
         vol.Required("entry_id"): str,
         vol.Required("curves"): dict,
         vol.Optional("curve_groups"): dict,
+        vol.Optional("color_temp_curves"): dict,
     }
 )
 @callback
@@ -388,7 +469,7 @@ def ws_save_curves(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Persist brightness curves (and optional Curves-UI groups) into options."""
+    """Persist brightness curves (and optional groups/colour temp curves) into options."""
     entry = _entry(hass, msg["entry_id"])
     if entry is None:
         connection.send_error(msg["id"], "not_found", "Config entry not found")
@@ -415,10 +496,25 @@ def ws_save_curves(
         )
     _sync_group_curves(cleaned, groups, binary_lights)
 
+    if "color_temp_curves" in msg:
+        raw_ct: dict[str, Any] = msg["color_temp_curves"]
+        cleaned_ct: dict[str, dict[str, int]] = {}
+        for entity_id, payload in raw_ct.items():
+            if entity_id not in lights or not isinstance(payload, dict):
+                continue
+            cleaned_ct[entity_id] = _clean_color_temp_payload(
+                entity_id, payload, binary_lights
+            )
+        _sync_group_color_temp_curves(cleaned_ct, groups, binary_lights)
+        cleaned_ct = {eid: cfg for eid, cfg in cleaned_ct.items() if cfg}
+    else:
+        cleaned_ct = dict(entry.options.get(CONF_COLOR_TEMP_CURVES, {}))
+
     new_options = {
         **entry.options,
         CONF_BRIGHTNESS_CURVES: cleaned,
         CONF_CURVE_GROUPS: groups,
+        CONF_COLOR_TEMP_CURVES: cleaned_ct,
     }
     hass.config_entries.async_update_entry(entry, options=new_options)
 
@@ -428,10 +524,22 @@ def ws_save_curves(
             {CONF_BRIGHTNESS_CURVES: cleaned},
             binary_lights=binary_lights,
         )
+    if switch is not None and hasattr(switch, "color_temp_curves"):
+        merged_data = {**entry.data, **new_options}
+        switch.color_temp_curves = ColorTempCurveSet.from_options(
+            {CONF_COLOR_TEMP_CURVES: cleaned_ct},
+            min_kelvin=int(merged_data.get(CONF_MIN_COLOR_TEMP, DEFAULT_MIN_KELVIN)),
+            max_kelvin=int(merged_data.get(CONF_MAX_COLOR_TEMP, DEFAULT_MAX_KELVIN)),
+        )
 
     connection.send_result(
         msg["id"],
-        {"ok": True, "curves": cleaned, "curve_groups": groups},
+        {
+            "ok": True,
+            "curves": cleaned,
+            "curve_groups": groups,
+            "color_temp_curves": cleaned_ct,
+        },
     )
 
 
@@ -519,6 +627,8 @@ def ws_update_lights(
 
     curves = dict(entry.options.get(CONF_BRIGHTNESS_CURVES, {}))
     curves = {eid: cfg for eid, cfg in curves.items() if eid in seen}
+    color_temp_curves = dict(entry.options.get(CONF_COLOR_TEMP_CURVES, {}))
+    color_temp_curves = {eid: cfg for eid, cfg in color_temp_curves.items() if eid in seen}
     binary_for_groups = {eid for eid in seen if is_binary_light(hass, eid)}
     groups = _normalize_curve_groups(
         entry.options.get(CONF_CURVE_GROUPS, {}),
@@ -529,6 +639,7 @@ def ws_update_lights(
         **entry.options,
         CONF_LIGHTS: cleaned,
         CONF_BRIGHTNESS_CURVES: curves,
+        CONF_COLOR_TEMP_CURVES: color_temp_curves,
         CONF_CURVE_GROUPS: groups,
     }
     hass.config_entries.async_update_entry(entry, options=new_options)
@@ -541,6 +652,13 @@ def ws_update_lights(
             switch.brightness_curves = BrightnessCurveSet.from_options(
                 {CONF_BRIGHTNESS_CURVES: curves},
                 binary_lights=binary_lights,
+            )
+        if hasattr(switch, "color_temp_curves"):
+            merged_data = {**entry.data, **new_options}
+            switch.color_temp_curves = ColorTempCurveSet.from_options(
+                {CONF_COLOR_TEMP_CURVES: color_temp_curves},
+                min_kelvin=int(merged_data.get(CONF_MIN_COLOR_TEMP, DEFAULT_MIN_KELVIN)),
+                max_kelvin=int(merged_data.get(CONF_MAX_COLOR_TEMP, DEFAULT_MAX_KELVIN)),
             )
 
     connection.send_result(
