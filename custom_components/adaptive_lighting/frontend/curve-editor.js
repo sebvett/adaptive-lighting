@@ -460,6 +460,9 @@
         selectedPointVirtual: null,
         dirty: false,
         roomPct: 55,
+        intensity: 100,
+        intensityFloor: "sleep",
+        intensityNumberEnabled: false,
         lightStates: {},
         availableLights: [],
         /** Entity ids checked for a new Curves-UI group (survives list re-renders). */
@@ -530,6 +533,13 @@
                   <div class="al-scrub-grab" data-el="scrub-grab"></div>
                   <span class="al-scrub-label" data-el="scrub-label">55%</span>
                 </div>
+              </div>
+
+              <div class="al-intensity-bar" title="Blends the whole room from Adaptive Lighting's sun target toward the floor (sleep or min)">
+                <span class="al-intensity-label">Intensity</span>
+                <input type="range" min="0" max="100" step="1" value="100" class="al-intensity-slider" data-el="intensity-slider" aria-label="Room intensity" />
+                <span class="al-intensity-val" data-el="intensity-val">100%</span>
+                <span class="al-intensity-floor" data-el="intensity-floor">→ sleep</span>
               </div>
 
               <div class="al-plot-footer">
@@ -603,6 +613,9 @@
         scrubFill: this.root.querySelector('[data-el="scrub-fill"]'),
         scrubGrab: this.root.querySelector('[data-el="scrub-grab"]'),
         scrubLabel: this.root.querySelector('[data-el="scrub-label"]'),
+        intensitySlider: this.root.querySelector('[data-el="intensity-slider"]'),
+        intensityVal: this.root.querySelector('[data-el="intensity-val"]'),
+        intensityFloor: this.root.querySelector('[data-el="intensity-floor"]'),
         groupDrawer: this.root.querySelector('[data-el="group-drawer"]'),
         groupMeta: this.root.querySelector('[data-el="group-meta"]'),
         groupCancel: this.root.querySelector('[data-el="group-cancel"]'),
@@ -638,6 +651,13 @@
 
       this.els.modeBtns.forEach((btn) => {
         btn.addEventListener("click", () => this.setMode(btn.dataset.mode));
+      });
+
+      this.els.intensitySlider.addEventListener("input", () => {
+        this.setIntensity(Number(this.els.intensitySlider.value), { live: true });
+      });
+      this.els.intensitySlider.addEventListener("change", () => {
+        this.applyIntensity(Number(this.els.intensitySlider.value));
       });
 
       this.els.scrub.addEventListener("pointerdown", (e) => this.onScrubDown(e));
@@ -713,6 +733,12 @@
             this.state.roomPct = pct;
           }
         }
+        if (result.intensity && document.activeElement !== this.els.intensitySlider) {
+          const iv = Number(result.intensity.value);
+          if (Number.isFinite(iv)) this.state.intensity = clamp(Math.round(iv), 0, 100);
+          if (result.intensity.floor) this.state.intensityFloor = result.intensity.floor;
+          this.state.intensityNumberEnabled = Boolean(result.intensity.number_enabled);
+        }
         this.fillAddSelect();
         this.render();
       } catch (_) {
@@ -737,6 +763,10 @@
       this.state.groupCheckedIds = new Set();
       const roomPct = Number(payload.room?.brightness_pct);
       this.state.roomPct = Number.isFinite(roomPct) ? roomPct : 55;
+      const iv = Number(payload.intensity?.value);
+      this.state.intensity = Number.isFinite(iv) ? clamp(Math.round(iv), 0, 100) : 100;
+      this.state.intensityFloor = payload.intensity?.floor || "sleep";
+      this.state.intensityNumberEnabled = Boolean(payload.intensity?.number_enabled);
       const binarySet = new Set(payload.binary_lights || []);
 
       this.state.curves = {};
@@ -1017,10 +1047,11 @@
         this.els.scrubFill.style.backgroundSize = pct > 0 ? `${(10000 / Math.max(pct, 1)).toFixed(1)}% 100%` : "100% 100%";
 
         if (sel && !this.isBinaryLight(sel.primary)) {
-          const curK = sampleTempCurve(tc, pct, minK, maxK, fallback);
-          this.els.roomExtra.textContent = `· ${formatKelvin(curK)}`;
+          const bulbPct = this.curvePctAtPlayhead(sel.primary);
+          const curK = sampleTempCurve(tc, bulbPct, minK, maxK, fallback);
+          this.els.roomExtra.textContent = `· ${bulbPct}% · ${formatKelvin(curK)}`;
           this.els.roomSwatch.style.background = kelvinToRgb(curK);
-          this.els.roomSwatch.style.opacity = String(0.35 + (pct / 100) * 0.65);
+          this.els.roomSwatch.style.opacity = bulbPct > 0 ? String(0.35 + (bulbPct / 100) * 0.65) : "0.45";
         } else {
           this.els.roomExtra.textContent = "";
           this.els.roomSwatch.style.background = "var(--al-muted)";
@@ -1035,7 +1066,7 @@
           const tc = this.state.colorTempCurves[sel.primary];
           const curK = this.isBinaryLight(sel.primary)
             ? 3000
-            : sampleTempCurve(tc, pct, minK, maxK, this.sunFallbackKelvin(sel.primary));
+            : sampleTempCurve(tc, curPct, minK, maxK, this.sunFallbackKelvin(sel.primary));
           this.els.roomExtra.textContent = this.isBinaryLight(sel.primary)
             ? `· ${curPct >= 100 ? "On" : "Off"}`
             : `· ${curPct}%`;
@@ -1047,6 +1078,44 @@
           this.els.roomSwatch.style.background = "var(--al-accent)";
           this.els.roomSwatch.style.opacity = "1";
         }
+      }
+      this.updateIntensityChrome();
+    }
+
+    updateIntensityChrome() {
+      if (!this.els.intensitySlider) return;
+      const val = clamp(Math.round(Number(this.state.intensity) || 0), 0, 100);
+      this.els.intensitySlider.value = String(val);
+      this.els.intensityVal.textContent = `${val}%`;
+      this.els.intensityFloor.textContent = `→ ${this.state.intensityFloor || "sleep"}`;
+    }
+
+    setIntensity(val, { live = false } = {}) {
+      this.state.intensity = clamp(Math.round(val), 0, 100);
+      this.updateIntensityChrome();
+      if (live) {
+        if (this._intensityTimer) clearTimeout(this._intensityTimer);
+        this._intensityTimer = setTimeout(() => {
+          this._intensityTimer = null;
+          this.applyIntensity(this.state.intensity);
+        }, LIVE_THROTTLE_MS);
+      }
+    }
+
+    async applyIntensity(val) {
+      const clamped = clamp(Math.round(val), 0, 100);
+      if (this.demo) {
+        this.setStatus(`Demo room intensity set to ${clamped}% (→ ${this.state.intensityFloor}).`, "ok");
+        return;
+      }
+      try {
+        await this.ws("adaptive_lighting/set_intensity", {
+          entry_id: this.state.entryId,
+          intensity: clamped,
+        });
+        this.setStatus(`Room intensity set to ${clamped}%.`, "ok");
+      } catch (err) {
+        this.setStatus(`Could not set intensity: ${err}`, "error");
       }
     }
 
@@ -1410,7 +1479,7 @@
         const pct = this.curvePctAtPlayhead(s.primary);
         const curK = isBinary
           ? null
-          : sampleTempCurve(tc, this.state.roomPct, minK, maxK, this.sunFallbackKelvin(s.primary));
+          : sampleTempCurve(tc, pct, minK, maxK, this.sunFallbackKelvin(s.primary));
 
         const badges = [];
         if (isBinary) {
@@ -1583,7 +1652,7 @@
         );
       }
       grid.push(
-        `<text class="al-axis-title" x="${PAD.l + plotW / 2}" y="${VB.h - 8}" text-anchor="middle">Room brightness</text>`
+        `<text class="al-axis-title" x="${PAD.l + plotW / 2}" y="${VB.h - 8}" text-anchor="middle">${isTemp ? "Light brightness" : "Room brightness"}</text>`
       );
 
       if (isTemp) {
@@ -1680,8 +1749,10 @@
               );
             }
           }
-          const kAtPlay = sampleTempCurve(tc, roomPct, minK, maxK, sunK);
+          const bulbPct = Math.round(sampleCurve(curve, roomPct));
+          const kAtPlay = sampleTempCurve(tc, bulbPct, minK, maxK, sunK);
           readoutItems.push({
+            xPct: bulbPct,
             y: toSvgTempY(kAtPlay, minK, maxK),
             dotY: toSvgTempY(kAtPlay, minK, maxK),
             color,
@@ -1702,6 +1773,7 @@
           }
           const yVal = sampleCurve(curve, roomPct);
           readoutItems.push({
+            xPct: roomPct,
             y: toSvgY(yVal),
             dotY: toSvgY(yVal),
             color,
@@ -1712,8 +1784,14 @@
         }
       });
 
-      // Playhead vertical line
-      const playhead = `<line class="al-playhead" x1="${playX}" y1="${PAD.t}" x2="${playX}" y2="${VB.h - PAD.b}" />`;
+      // Playhead vertical line (tracks selected light's output % in CT mode)
+      const activeSel = this.selectedSeriesObj();
+      const headPct =
+        isTemp && activeSel && !this.isBinaryLight(activeSel.primary)
+          ? Math.round(sampleCurve(this.state.curves[activeSel.primary], roomPct))
+          : roomPct;
+      const headX = toSvgX(headPct);
+      const playhead = `<line class="al-playhead" x1="${headX}" y1="${PAD.t}" x2="${headX}" y2="${VB.h - PAD.b}" />`;
 
       // De-overlap playhead readout labels vertically
       readoutItems.sort((a, b) => a.y - b.y);
@@ -1732,16 +1810,17 @@
           }
         }
       }
-      const flipLeft = roomPct > 75;
       const readouts = readoutItems
         .map((item) => {
+          const itemX = toSvgX(item.xPct);
+          const flipLeft = item.xPct > 75;
           const text = `${item.short} ${item.val}`;
           const approxW = Math.max(46, text.length * 5.6 + 10);
-          const lx = flipLeft ? playX - 9 : playX + 9;
+          const lx = flipLeft ? itemX - 9 : itemX + 9;
           const rx = flipLeft ? lx - approxW - 4 : lx - 4;
           const anchor = flipLeft ? "end" : "start";
           return `
-            <circle cx="${playX}" cy="${item.dotY.toFixed(1)}" r="${item.active ? 4.2 : 3.2}" fill="${item.color}" stroke="var(--al-surface)" stroke-width="1.5" />
+            <circle cx="${itemX.toFixed(1)}" cy="${item.dotY.toFixed(1)}" r="${item.active ? 4.2 : 3.2}" fill="${item.color}" stroke="var(--al-surface)" stroke-width="1.5" />
             <rect class="al-readout-pill" x="${rx.toFixed(1)}" y="${(item.y - 8.5).toFixed(1)}" width="${approxW.toFixed(1)}" height="15" rx="4" />
             <text class="al-playhead-readout" x="${lx.toFixed(1)}" y="${(item.y + 2.5).toFixed(1)}" text-anchor="${anchor}" fill="${item.color}">${escapeHtml(text)}</text>
           `;

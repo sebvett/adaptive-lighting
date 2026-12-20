@@ -1579,6 +1579,11 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
         features = _supported_features(state)
         use_transition = "transition" in features and transition > 0
         room_brightness = self._virtual_room_brightness()
+        entity_brightness = (
+            self.brightness_curves.translate(light, room_brightness)
+            if hasattr(self, "brightness_curves")
+            else room_brightness
+        )
         color_target = (
             self._color_adaptation_target(
                 state,
@@ -1593,7 +1598,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             ATTR_COLOR_TEMP_KELVIN in color_target
             and hasattr(self, "color_temp_curves")
         ):
-            override_k = self.color_temp_curves.translate(light, room_brightness)
+            override_k = self.color_temp_curves.translate(light, entity_brightness)
             if override_k is not None:
                 min_kelvin = state.attributes["min_color_temp_kelvin"]
                 max_kelvin = state.attributes["max_color_temp_kelvin"]
@@ -1617,9 +1622,7 @@ class AdaptiveSwitch(SwitchEntity, RestoreEntity):
             and hasattr(self, "brightness_curves")
         ):
             # Lightener-style remap: room brightness → this light's curve.
-            service_data[ATTR_BRIGHTNESS] = self.brightness_curves.translate(
-                light, room_brightness
-            )
+            service_data[ATTR_BRIGHTNESS] = entity_brightness
 
         required_attrs = [
             ATTR_RGB_COLOR,
