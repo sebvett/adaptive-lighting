@@ -1,0 +1,102 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # Check daily at 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'sebvett/adaptive-lighting'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge upstream main if conflict-free
+        id: merge
+        env:
+          UPSTREAM_URL: https://github.com/basnijholt/adaptive-lighting.git
+        run: |
+          set -euo pipefail
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch upstream main
+
+          UPSTREAM_SHA=$(git rev-parse --short upstream/main)
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "status=up_to_date" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream/main ($UPSTREAM_SHA)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          BEHIND=$(git rev-list --count HEAD..upstream/main)
+          echo "behind=$BEHIND" >> "$GITHUB_OUTPUT"
+
+          if git merge --no-edit upstream/main; then
+            git push origin HEAD:main
+            echo "status=merged" >> "$GITHUB_OUTPUT"
+            echo "Merged $BEHIND upstream commit(s) through \`$UPSTREAM_SHA\` into \`main\`." >> "$GITHUB_STEP_SUMMARY"
+          else
+            CONFLICTS=$(git diff --name-only --diff-filter=U | sort || true)
+            git merge --abort
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            {
+              echo "conflicts<<EOF"
+              echo "$CONFLICTS"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "Skipped automatic merge of $BEHIND upstream commit(s) (\`$UPSTREAM_SHA\`) due to conflicts:"
+              echo ""
+              echo '```'
+              echo "$CONFLICTS"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Open issue on merge conflict
+        if: steps.merge.outputs.status == 'conflict'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+          BEHIND: ${{ steps.merge.outputs.behind }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+        run: |
+          set -euo pipefail
+          TITLE="Upstream sync conflict ($UPSTREAM_SHA)"
+          EXISTING=$(gh issue list --state open --search "$TITLE in:title" --json number --jq 'length')
+          if [ "$EXISTING" -gt 0 ]; then
+            echo "Conflict issue for $UPSTREAM_SHA already open; skipping duplicate."
+            exit 0
+          fi
+          BODY=$(cat <<EOF
+          The scheduled **Sync upstream** workflow skipped merging **$BEHIND** commit(s) from \`basnijholt/adaptive-lighting:main\` (\`$UPSTREAM_SHA\`) because of merge conflicts in:
+
+          \`\`\`
+          $CONFLICTS
+          \`\`\`
+
+          \`main\` was left unchanged. Please merge \`upstream/main\` manually and resolve these conflicts.
+          EOF
+          )
+          gh issue create --title "$TITLE" --body "$BODY"
